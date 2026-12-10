@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import {
   Behavior,
   GoogleGenAI,
@@ -33,7 +34,19 @@ import type {
 } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const GEMINI_API_KEY = (
+  process.env.GEMINI_API_KEY ||
+  process.env.GOOGLE_API_KEY ||
+  process.env.API_KEY ||
+  ''
+).trim();
+
+const MISSING_KEY_PAYLOAD = {
+  error:
+    'مفتاح Gemini API غير مضاف في أسرار بيئة التشغيل (GEMINI_API_KEY). أضف GEMINI_API_KEY في لوحة Settings > Secrets ثم أعد تشغيل الخادم.',
+  code: 'MISSING_GEMINI_API_KEY',
+  envVar: 'GEMINI_API_KEY',
+};
 
 const ai = new GoogleGenAI({
   apiKey: GEMINI_API_KEY,
@@ -260,8 +273,11 @@ const fetchPublicPageTool: FunctionDeclaration = {
 
 function safeLogError(label: string, error: unknown) {
   const raw = error instanceof Error ? error.message : String(error ?? 'Unknown error');
-  // Redact any accidental API key pattern before logging
-  const sanitized = raw.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]');
+  // Redact any accidental API key pattern or active key before logging
+  let sanitized = raw.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]');
+  if (GEMINI_API_KEY) {
+    sanitized = sanitized.split(GEMINI_API_KEY).join('[REDACTED_KEY]');
+  }
   console.error(label, sanitized.slice(0, 400));
 }
 
@@ -438,7 +454,20 @@ async function startServer() {
   app.use('/api', rateLimitApi);
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, hasApiKey: Boolean(GEMINI_API_KEY) });
+    const databaseConfigured = Boolean(
+      firebaseConfig?.projectId &&
+        firebaseConfig.projectId !== 'remixed-project-id' &&
+        firebaseConfig?.firestoreDatabaseId
+    );
+    res.json({
+      ok: true,
+      hasApiKey: Boolean(GEMINI_API_KEY),
+      envVar: 'GEMINI_API_KEY',
+      status: GEMINI_API_KEY ? 'ready' : 'missing_api_key',
+      databaseProvider: 'firestore',
+      databaseConfigured,
+      firestoreDatabaseId: databaseConfigured ? firebaseConfig.firestoreDatabaseId : null,
+    });
   });
 
   // 1A. Ultra-Fast Streaming AI Chat (SSE) + Multimodal Image + Google Search + URL Context
@@ -455,7 +484,7 @@ async function startServer() {
 
     try {
       if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        res.status(503).json(MISSING_KEY_PAYLOAD);
         return;
       }
 
@@ -670,7 +699,7 @@ async function startServer() {
   app.post('/api/chat', async (req, res) => {
     try {
       if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        res.status(503).json(MISSING_KEY_PAYLOAD);
         return;
       }
 
@@ -849,7 +878,7 @@ async function startServer() {
 
     try {
       if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        res.status(503).json(MISSING_KEY_PAYLOAD);
         return;
       }
 
@@ -857,7 +886,7 @@ async function startServer() {
         text,
         voiceId = 'young_man',
         emotion = 'neutral',
-      } = req.body as {
+      } = (req.body ?? {}) as {
         text?: string;
         voiceId?: VoiceId;
         emotion?: EmotionState;
@@ -869,6 +898,8 @@ async function startServer() {
       }
 
       const preset = getVoicePreset(voiceId);
+      const isFemaleVoice = preset.id === 'adult_woman' || preset.id === 'child_girl';
+      const fallbackVoiceName = isFemaleVoice ? 'Kore' : 'Zephyr';
       const cleanText = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim().slice(0, 900);
       const emotionStyle =
         emotion === 'laughing' || emotion === 'happy'
@@ -885,7 +916,10 @@ async function startServer() {
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
-      const runTtsStream = async (modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts') => {
+      const runTtsStream = async (
+        modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
+        voiceName: string
+      ) => {
         const stream = await ttsAi.models.generateContentStream({
           model: modelName,
           contents: [
@@ -907,7 +941,7 @@ async function startServer() {
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: {
-                  voiceName: preset.geminiVoiceName,
+                  voiceName,
                 },
               },
             },
@@ -933,14 +967,20 @@ async function startServer() {
 
       let emitted = 0;
       try {
-        emitted = await runTtsStream(preset.ttsModel);
+        emitted = await runTtsStream(preset.ttsModel, preset.geminiVoiceName);
       } catch (primaryErr) {
         if (clientClosed) return;
-        if (!isRetryableUpstreamError(primaryErr)) {
-          throw primaryErr;
+        await new Promise((r) => setTimeout(r, 200));
+        try {
+          emitted = await runTtsStream(alternateModel, preset.geminiVoiceName);
+        } catch (secondaryErr) {
+          if (clientClosed) return;
+          if (preset.geminiVoiceName !== fallbackVoiceName) {
+            emitted = await runTtsStream('gemini-3.8-flash-lite-tts', fallbackVoiceName);
+          } else {
+            throw secondaryErr ?? primaryErr;
+          }
         }
-        await new Promise((r) => setTimeout(r, 250));
-        emitted = await runTtsStream(alternateModel);
       }
 
       if (!clientClosed && !res.writableEnded) {
@@ -967,7 +1007,7 @@ async function startServer() {
   app.post('/api/tts', async (req, res) => {
     try {
       if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        res.status(503).json(MISSING_KEY_PAYLOAD);
         return;
       }
 
@@ -975,7 +1015,7 @@ async function startServer() {
         text,
         voiceId = 'young_man',
         emotion = 'neutral',
-      } = req.body as {
+      } = (req.body ?? {}) as {
         text?: string;
         voiceId?: VoiceId;
         emotion?: EmotionState;
@@ -987,6 +1027,8 @@ async function startServer() {
       }
 
       const preset = getVoicePreset(voiceId);
+      const isFemaleVoice = preset.id === 'adult_woman' || preset.id === 'child_girl';
+      const fallbackVoiceName = isFemaleVoice ? 'Kore' : 'Zephyr';
       const cleanText = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim().slice(0, 1200);
       const emotionStyle =
         emotion === 'laughing' || emotion === 'happy'
@@ -997,7 +1039,10 @@ async function startServer() {
               ? ' Excited, amazed tone.'
               : '';
 
-      const callTts = (modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts') =>
+      const callTts = (
+        modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
+        voiceName: string
+      ) =>
         ttsAi.models.generateContent({
           model: modelName,
           contents: [
@@ -1018,7 +1063,7 @@ async function startServer() {
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: {
-                  voiceName: preset.geminiVoiceName,
+                  voiceName,
                 },
               },
             },
@@ -1031,14 +1076,21 @@ async function startServer() {
           : 'gemini-3.8-flash-lite-tts';
 
       let response;
+      let usedVoiceName = preset.geminiVoiceName;
       try {
-        response = await callTts(preset.ttsModel);
+        response = await callTts(preset.ttsModel, preset.geminiVoiceName);
       } catch (primaryErr) {
-        if (!isRetryableUpstreamError(primaryErr)) {
-          throw primaryErr;
+        await new Promise((r) => setTimeout(r, 200));
+        try {
+          response = await callTts(alternateModel, preset.geminiVoiceName);
+        } catch (secondaryErr) {
+          if (preset.geminiVoiceName !== fallbackVoiceName) {
+            usedVoiceName = fallbackVoiceName;
+            response = await callTts('gemini-3.8-flash-lite-tts', fallbackVoiceName);
+          } else {
+            throw secondaryErr ?? primaryErr;
+          }
         }
-        await new Promise((r) => setTimeout(r, 250));
-        response = await callTts(alternateModel);
       }
 
       const base64Audio =
@@ -1052,7 +1104,7 @@ async function startServer() {
       res.json({
         audioBase64: base64Audio,
         mimeType: 'audio/wav',
-        voiceName: preset.geminiVoiceName,
+        voiceName: usedVoiceName,
       });
     } catch (error) {
       safeLogError('TTS API error:', error);
@@ -1065,11 +1117,11 @@ async function startServer() {
   app.post('/api/transcribe', async (req, res) => {
     try {
       if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        res.status(503).json(MISSING_KEY_PAYLOAD);
         return;
       }
 
-      const { audioBase64, mimeType = 'audio/webm', languageHint = 'auto' } = req.body as {
+      const { audioBase64, mimeType = 'audio/webm', languageHint = 'auto' } = (req.body ?? {}) as {
         audioBase64?: string;
         mimeType?: string;
         languageHint?: string;
@@ -1109,10 +1161,11 @@ async function startServer() {
           contents,
         });
       } catch (primaryErr) {
-        if (!isRetryableUpstreamError(primaryErr)) {
+        const raw = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? '');
+        if (!isRetryableUpstreamError(primaryErr) && !/\b(400|404)\b/.test(raw)) {
           throw primaryErr;
         }
-        await new Promise((r) => setTimeout(r, 400));
+        await new Promise((r) => setTimeout(r, 300));
         response = await ai.models.generateContent({
           model: 'gemini-3.5-flash-lite',
           contents,
@@ -1125,6 +1178,29 @@ async function startServer() {
       const formatted = formatGeminiError(error);
       res.status(formatted.status).json({ error: formatted.message });
     }
+  });
+
+  // Ensure unknown /api/* routes always return JSON (never HTML)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'مسار API غير موجود.' });
+  });
+
+  // Ensure JSON parse/middleware errors on /api/* always return JSON (never HTML)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api') || err instanceof SyntaxError) {
+      const status =
+        typeof (err as { status?: number })?.status === 'number'
+          ? (err as { status: number }).status
+          : 400;
+      res.status(status).json({
+        error:
+          err instanceof SyntaxError
+            ? 'صيغة JSON غير صالحة في الطلب.'
+            : 'حدث خطأ أثناء معالجة طلب API.',
+      });
+      return;
+    }
+    next(err);
   });
 
   const server = http.createServer(app);
@@ -1142,7 +1218,7 @@ async function startServer() {
 
   wss.on('connection', async (clientWs: WebSocket, req) => {
     if (!GEMINI_API_KEY) {
-      clientWs.send(JSON.stringify({ error: 'GEMINI_API_KEY is not configured.' }));
+      clientWs.send(JSON.stringify(MISSING_KEY_PAYLOAD));
       clientWs.close();
       return;
     }
@@ -1343,7 +1419,7 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

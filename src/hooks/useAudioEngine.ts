@@ -135,6 +135,8 @@ export function useAudioEngine({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const vadRafRef = useRef<number>(0);
+  const recordingStartingRef = useRef(false);
+  const recordingCancelledRef = useRef(false);
 
   // Live API WebSocket refs
   const liveWsRef = useRef<WebSocket | null>(null);
@@ -361,6 +363,91 @@ export function useAudioEngine({
     [schedulePcm24Chunk]
   );
 
+  // Helper: Unary /api/tts WAV fallback for single phrase
+  const playUnaryTts = useCallback(
+    async (
+      text: string,
+      voiceId: VoiceId,
+      emotion: EmotionState,
+      seq: number,
+      signal: AbortSignal,
+      messageId?: string,
+      onFirstAudio?: () => void
+    ): Promise<void> => {
+      const currentSettings = settingsRef.current;
+      const cacheKey = `${voiceId}:${emotion}:${text}`;
+      let audioBase64 = ttsCacheRef.current.get(cacheKey);
+
+      if (!audioBase64) {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({ text, voiceId, emotion }),
+        });
+
+        const ctype = res.headers.get('content-type') || '';
+        if (!res.ok) {
+          const errData = ctype.includes('application/json')
+            ? ((await res.json().catch(() => ({}))) as { error?: string })
+            : {};
+          throw new Error(errData.error || 'فشل توليد الصوت');
+        }
+        if (!ctype.includes('application/json')) {
+          throw new Error('استجابة غير متوقعة من خدمة الصوت.');
+        }
+
+        const data = (await res.json()) as { audioBase64?: string };
+        if (!data.audioBase64) return;
+        audioBase64 = data.audioBase64;
+        if (ttsCacheRef.current.size > 24) {
+          const firstKey = ttsCacheRef.current.keys().next().value;
+          if (firstKey) ttsCacheRef.current.delete(firstKey);
+        }
+        ttsCacheRef.current.set(cacheKey, audioBase64);
+      }
+
+      if (signal.aborted || seq !== speechSeqRef.current) return;
+
+      const { ctx, gain, analyser } = await ensurePlaybackAudioContext();
+      if (signal.aborted || seq !== speechSeqRef.current) return;
+
+      const wavBytes = base64ToUint8Array(audioBase64);
+      const wavBuffer = new ArrayBuffer(wavBytes.byteLength);
+      new Uint8Array(wavBuffer).set(wavBytes);
+      const audioBuffer = await ctx.decodeAudioData(wavBuffer);
+
+      if (signal.aborted || seq !== speechSeqRef.current) return;
+
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.playbackRate.value = Math.min(
+        1.8,
+        Math.max(0.6, currentSettings.speechRate)
+      );
+      source.detune.value = (currentSettings.speechPitch - 1) * 700;
+      source.connect(gain);
+      activeSourcesRef.current.add(source);
+      setAnalyserNode(analyser);
+      setIsSpeaking(true);
+      setSpeakingMessageId(messageId ?? null);
+      onFirstAudio?.();
+
+      await new Promise<void>((resolve) => {
+        source.onended = () => {
+          activeSourcesRef.current.delete(source);
+          if (activeSourcesRef.current.size === 0 && seq === speechSeqRef.current) {
+            setIsSpeaking(false);
+            setSpeakingMessageId(null);
+          }
+          resolve();
+        };
+        source.start(0);
+      });
+    },
+    [ensurePlaybackAudioContext]
+  );
+
   // Pipelined streaming speech session: speaks each sentence as soon as chat streams it!
   const beginSpeechStreamSession = useCallback(
     (
@@ -378,6 +465,13 @@ export function useAudioEngine({
       let firedAudio = false;
       let lastScheduledSource: AudioBufferSourceNode | null = null;
 
+      const fireFirst = () => {
+        if (!firedAudio) {
+          firedAudio = true;
+          onFirstAudio?.();
+        }
+      };
+
       const enqueuePhrase = (phrase: string) => {
         const clean = phrase.trim();
         if (!clean || controller.signal.aborted || seq !== speechSeqRef.current) return;
@@ -393,28 +487,35 @@ export function useAudioEngine({
             return;
           }
           try {
-            await streamTtsPhrase(
-              clean,
-              settingsRef.current.voiceId,
-              emotion,
-              seq,
-              controller.signal,
-              messageId,
-              () => {
-                if (!firedAudio) {
-                  firedAudio = true;
-                  onFirstAudio?.();
-                }
+            try {
+              await streamTtsPhrase(
+                clean,
+                settingsRef.current.voiceId,
+                emotion,
+                seq,
+                controller.signal,
+                messageId,
+                fireFirst
+              );
+              for (const s of activeSourcesRef.current) {
+                lastScheduledSource = s;
               }
-            );
-            // Track last active source for wait-on-finish
-            for (const s of activeSourcesRef.current) {
-              lastScheduledSource = s;
+            } catch (streamErr) {
+              if ((streamErr as Error).name === 'AbortError') throw streamErr;
+              // Seamless fallback to unary /api/tts WAV if SSE TTS stream failed
+              await playUnaryTts(
+                clean,
+                settingsRef.current.voiceId,
+                emotion,
+                seq,
+                controller.signal,
+                messageId,
+                fireFirst
+              );
             }
           } catch (err) {
             if ((err as Error).name === 'AbortError') return;
             failedOnce = true;
-            // Report honest upstream error once without interrupting text stream
             onErrorRef.current?.(
               err instanceof Error ? err.message : 'تعذر تشغيل الصوت المباشر.'
             );
@@ -457,10 +558,10 @@ export function useAudioEngine({
 
       return { enqueuePhrase, finish, abort };
     },
-    [stopSpeaking, streamTtsPhrase]
+    [playUnaryTts, stopSpeaking, streamTtsPhrase]
   );
 
-  // Unary/Replay/Preview speech (tries streaming first on normal/medium, caches unary WAV for instant replays)
+  // Unary/Replay/Preview speech (tries streaming first on normal/medium, falls back to unary WAV)
   const speakText = useCallback(
     async (
       text: string,
@@ -484,33 +585,44 @@ export function useAudioEngine({
         const cacheKey = `${activeVoice}:${emotion}:${clean}`;
         let audioBase64 = ttsCacheRef.current.get(cacheKey);
 
-        // If uncached & <= 500 chars & not slow, use ultra-low-latency streaming PCM directly!
+        // If uncached & <= 500 chars & not slow, try ultra-low-latency streaming PCM first, then fallback to unary WAV!
         if (!audioBase64 && clean.length <= 500 && networkTierRef.current !== 'slow') {
-          await streamTtsPhrase(
-            clean,
-            activeVoice,
-            emotion,
-            seq,
-            controller.signal,
-            messageId
-          );
-          if (activeSourcesRef.current.size > 0) {
-            await new Promise<void>((resolve) => {
-              const check = () => {
-                if (
-                  activeSourcesRef.current.size === 0 ||
-                  controller.signal.aborted ||
-                  seq !== speechSeqRef.current
-                ) {
-                  resolve();
-                } else {
-                  window.setTimeout(check, 60);
-                }
-              };
-              check();
-            });
+          try {
+            await streamTtsPhrase(
+              clean,
+              activeVoice,
+              emotion,
+              seq,
+              controller.signal,
+              messageId
+            );
+            if (activeSourcesRef.current.size > 0) {
+              await new Promise<void>((resolve) => {
+                const check = () => {
+                  if (
+                    activeSourcesRef.current.size === 0 ||
+                    controller.signal.aborted ||
+                    seq !== speechSeqRef.current
+                  ) {
+                    resolve();
+                  } else {
+                    window.setTimeout(check, 60);
+                  }
+                };
+                check();
+              });
+            }
+            if (seq === speechSeqRef.current) {
+              setIsSpeaking(false);
+              setSpeakingMessageId(null);
+            }
+            return;
+          } catch (streamErr) {
+            if ((streamErr as Error).name === 'AbortError' || seq !== speechSeqRef.current) {
+              return;
+            }
+            // Fall through to unary /api/tts below
           }
-          return;
         }
 
         if (!audioBase64) {
@@ -589,7 +701,14 @@ export function useAudioEngine({
     [ensurePlaybackAudioContext, stopSpeaking, streamTtsPhrase]
   );
 
+  const abortTranscription = useCallback(() => {
+    transcribeAbortRef.current?.abort();
+    transcribeAbortRef.current = null;
+    setIsTranscribing(false);
+  }, []);
+
   const stopRecording = useCallback(() => {
+    recordingCancelledRef.current = true;
     cancelAnimationFrame(vadRafRef.current);
     if (
       mediaRecorderRef.current &&
@@ -609,7 +728,7 @@ export function useAudioEngine({
   }, []);
 
   const startRecording = useCallback(async () => {
-    if (isRecording || isTranscribing) {
+    if (isRecording || isTranscribing || recordingStartingRef.current) {
       stopRecording();
       return;
     }
@@ -621,6 +740,8 @@ export function useAudioEngine({
 
     // Interrupt companion immediately when user starts speaking (Barge-in)
     stopSpeaking();
+    recordingStartingRef.current = true;
+    recordingCancelledRef.current = false;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -630,6 +751,11 @@ export function useAudioEngine({
           autoGainControl: true,
         },
       });
+      if (recordingCancelledRef.current) {
+        for (const t of stream.getTracks()) t.stop();
+        recordingStartingRef.current = false;
+        return;
+      }
       mediaStreamRef.current = stream;
 
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -755,9 +881,11 @@ export function useAudioEngine({
       };
 
       recorder.start(250);
+      recordingStartingRef.current = false;
       setIsRecording(true);
       vadRafRef.current = requestAnimationFrame(monitorVad);
     } catch (err) {
+      recordingStartingRef.current = false;
       setIsRecording(false);
       const name = (err as DOMException)?.name;
       onErrorRef.current?.(
@@ -1152,6 +1280,7 @@ export function useAudioEngine({
     stopSpeaking,
     startRecording,
     stopRecording,
+    abortTranscription,
     startLiveSession,
     stopLiveSession,
     updateLiveContext,

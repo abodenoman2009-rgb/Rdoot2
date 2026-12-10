@@ -1,6 +1,5 @@
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -8,9 +7,12 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentSnapshot,
+  type QueryDocumentSnapshot,
   type Timestamp,
 } from 'firebase/firestore';
 import { DEFAULT_USER_SETTINGS } from '../shared/catalog';
@@ -25,11 +27,19 @@ import { db, handleFirestoreError, OperationType, type User } from './firebase';
 
 const LOCAL_SETTINGS_KEY = 'robo_baby_settings_v1';
 const LOCAL_CONVERSATIONS_KEY = 'robo_baby_offline_cache_v1';
+const LOCAL_BACKUP_KEY = 'robo_baby_backup_v1';
+const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
+
+function sanitizeDocId(raw: string, fallbackPrefix: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+  if (cleaned && VALID_ID_REGEX.test(cleaned)) return cleaned;
+  return `${fallbackPrefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
 
 export function sanitizeSettings(raw: Partial<UserSettings> | undefined): UserSettings {
   const merged = { ...DEFAULT_USER_SETTINGS, ...(raw ?? {}) };
   return {
-    voiceId: merged.voiceId,
+    voiceId: String(merged.voiceId || 'young_man').slice(0, 40) as UserSettings['voiceId'],
     speechRate: Math.min(2.0, Math.max(0.5, Number(merged.speechRate) || 1.0)),
     speechPitch: Math.min(2.0, Math.max(0.5, Number(merged.speechPitch) || 1.0)),
     language: String(merged.language || 'auto').slice(0, 20) as UserSettings['language'],
@@ -69,7 +79,17 @@ export function loadLocalCache(): {
   try {
     const raw = localStorage.getItem(LOCAL_CONVERSATIONS_KEY);
     if (!raw) return { conversations: [], messagesByConv: {} };
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw) as {
+      conversations?: ConversationSummary[];
+      messagesByConv?: Record<string, ChatMessage[]>;
+    };
+    return {
+      conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
+      messagesByConv:
+        parsed.messagesByConv && typeof parsed.messagesByConv === 'object'
+          ? parsed.messagesByConv
+          : {},
+    };
   } catch {
     return { conversations: [], messagesByConv: {} };
   }
@@ -82,17 +102,48 @@ export function saveLocalCache(
   try {
     localStorage.setItem(
       LOCAL_CONVERSATIONS_KEY,
-      JSON.stringify({ conversations: conversations.slice(0, 20), messagesByConv })
+      JSON.stringify({ conversations: conversations.slice(0, 50), messagesByConv })
     );
   } catch {
     // Ignore storage quota errors
   }
 }
 
+export function createLocalBackupSnapshot(): {
+  createdAt: string;
+  settings: UserSettings;
+  conversations: ConversationSummary[];
+  messagesByConv: Record<string, ChatMessage[]>;
+} {
+  const snapshot = {
+    createdAt: new Date().toISOString(),
+    settings: loadLocalSettings(),
+    ...loadLocalCache(),
+  };
+  try {
+    localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return snapshot;
+}
+
 export async function ensureUserProfile(user: User): Promise<{
   settings: UserSettings;
   saveMemory: boolean;
+  displayName: string;
 }> {
+  const localSettings = loadLocalSettings();
+  const fallbackName = (user.displayName || user.email?.split('@')[0] || 'Robo Friend').slice(0, 100);
+
+  if (!user.emailVerified) {
+    return {
+      settings: localSettings,
+      saveMemory: true,
+      displayName: fallbackName,
+    };
+  }
+
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   try {
@@ -102,24 +153,22 @@ export async function ensureUserProfile(user: User): Promise<{
       return {
         settings: sanitizeSettings(data.settings),
         saveMemory: typeof data.saveMemory === 'boolean' ? data.saveMemory : true,
+        displayName: String(data.displayName || fallbackName).slice(0, 100),
       };
     }
 
-    const initialSettings = loadLocalSettings();
-    const displayName = (user.displayName || user.email?.split('@')[0] || 'Robo Friend').slice(0, 100);
     const email = (user.email || '').slice(0, 150);
-
     await setDoc(ref, {
       uid: user.uid,
-      displayName,
+      displayName: fallbackName,
       email,
       saveMemory: true,
-      settings: initialSettings,
+      settings: localSettings,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
-    return { settings: initialSettings, saveMemory: true };
+    return { settings: localSettings, saveMemory: true, displayName: fallbackName };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -151,33 +200,69 @@ export async function updateUserSettingsRemote(
   }
 }
 
-export async function fetchConversations(uid: string): Promise<ConversationSummary[]> {
+export async function updateUserDisplayNameRemote(
+  uid: string,
+  displayName: string
+): Promise<void> {
+  const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+  const safeName = displayName.trim().slice(0, 100);
+  if (!safeName) return;
+  try {
+    await updateDoc(ref, {
+      displayName: safeName,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+function mapConversationDoc(d: QueryDocumentSnapshot | DocumentSnapshot): ConversationSummary {
+  const data = d.data() ?? {};
+  const ts = data.updatedAt as Timestamp | undefined;
+  return {
+    id: d.id,
+    title: String(data.title || 'محادثة'),
+    dialect: String(data.dialect || 'auto'),
+    language: String(data.language || 'auto'),
+    messageCount: Number(data.messageCount || 0),
+    lastMessagePreview: String(data.lastMessagePreview || ''),
+    updatedAt: ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Date.now(),
+  };
+}
+
+export async function fetchConversationsPage(
+  uid: string,
+  pageSize = 25,
+  cursor?: QueryDocumentSnapshot | null
+): Promise<{
+  items: ConversationSummary[];
+  lastDoc: QueryDocumentSnapshot | null;
+  hasMore: boolean;
+}> {
   const path = `users/${uid}/conversations`;
   try {
-    const q = query(
-      collection(db, 'users', uid, 'conversations'),
-      where('ownerId', '==', uid),
-      limit(50)
-    );
+    const baseCol = collection(db, 'users', uid, 'conversations');
+    const q = cursor
+      ? query(baseCol, where('ownerId', '==', uid), startAfter(cursor), limit(pageSize))
+      : query(baseCol, where('ownerId', '==', uid), limit(pageSize));
     const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => {
-        const data = d.data();
-        const ts = data.updatedAt as Timestamp | undefined;
-        return {
-          id: d.id,
-          title: String(data.title || 'محادثة'),
-          dialect: String(data.dialect || 'auto'),
-          language: String(data.language || 'auto'),
-          messageCount: Number(data.messageCount || 0),
-          lastMessagePreview: String(data.lastMessagePreview || ''),
-          updatedAt: ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Date.now(),
-        };
-      })
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const items = snap.docs.map(mapConversationDoc).sort((a, b) => b.updatedAt - a.updatedAt);
+    const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+    return {
+      items,
+      lastDoc,
+      hasMore: snap.docs.length === pageSize,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export async function fetchConversations(uid: string): Promise<ConversationSummary[]> {
+  const page = await fetchConversationsPage(uid, 50, null);
+  return page.items;
 }
 
 export async function fetchConversationMessages(
@@ -235,34 +320,22 @@ export async function persistConversationExchange(params: {
     assistantMessage,
   } = params;
 
-  const convRef = doc(db, 'users', uid, 'conversations', conversationId);
-  const userMsgRef = doc(
-    db,
-    'users',
-    uid,
-    'conversations',
-    conversationId,
-    'messages',
-    userMessage.id
-  );
-  const botMsgRef = doc(
-    db,
-    'users',
-    uid,
-    'conversations',
-    conversationId,
-    'messages',
-    assistantMessage.id
-  );
+  const safeConvId = sanitizeDocId(conversationId, 'conv');
+  const safeUserMsgId = sanitizeDocId(userMessage.id, 'msg');
+  const safeBotMsgId = sanitizeDocId(assistantMessage.id, 'msg');
+
+  const convRef = doc(db, 'users', uid, 'conversations', safeConvId);
+  const userMsgRef = doc(db, 'users', uid, 'conversations', safeConvId, 'messages', safeUserMsgId);
+  const botMsgRef = doc(db, 'users', uid, 'conversations', safeConvId, 'messages', safeBotMsgId);
 
   const safeTitle = title.trim().slice(0, 160) || 'محادثة جديدة';
   const safePreview = assistantMessage.text.trim().slice(0, 300) || '...';
-  const safeSources = assistantMessage.sources.slice(0, 10).map((s) => ({
+  const safeSources = (assistantMessage.sources ?? []).slice(0, 10).map((s) => ({
     title: String(s.title || s.url).slice(0, 200),
     url: String(s.url).slice(0, 500),
   }));
 
-  const path = `users/${uid}/conversations/${conversationId}`;
+  const path = `users/${uid}/conversations/${safeConvId}`;
   try {
     const batch = writeBatch(db);
     if (isNewConversation) {
@@ -313,6 +386,65 @@ export async function persistConversationExchange(params: {
   }
 }
 
+export async function migrateLocalDataToCloud(uid: string): Promise<{ migratedCount: number }> {
+  const backup = createLocalBackupSnapshot();
+  if (backup.conversations.length === 0) {
+    return { migratedCount: 0 };
+  }
+
+  const existingRemote = await fetchConversations(uid);
+  const existingIds = new Set(existingRemote.map((c) => c.id));
+  let migratedCount = 0;
+
+  for (const conv of backup.conversations) {
+    const safeConvId = sanitizeDocId(conv.id, 'conv');
+    if (existingIds.has(safeConvId)) continue;
+
+    const msgs = (backup.messagesByConv[conv.id] ?? []).slice(0, 200);
+    if (msgs.length === 0) continue;
+
+    const convRef = doc(db, 'users', uid, 'conversations', safeConvId);
+    const batch = writeBatch(db);
+    batch.set(convRef, {
+      ownerId: uid,
+      title: String(conv.title || 'محادثة').trim().slice(0, 160) || 'محادثة',
+      dialect: String(conv.dialect || 'auto').slice(0, 40),
+      language: String(conv.language || 'auto').slice(0, 20),
+      messageCount: Math.min(500, msgs.length),
+      lastMessagePreview: String(conv.lastMessagePreview || msgs[msgs.length - 1]?.text || '').slice(0, 300),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const m of msgs) {
+      const safeMsgId = sanitizeDocId(m.id, 'msg');
+      const msgRef = doc(db, 'users', uid, 'conversations', safeConvId, 'messages', safeMsgId);
+      const safeSources = (m.sources ?? []).slice(0, 10).map((s) => ({
+        title: String(s.title || s.url).slice(0, 200),
+        url: String(s.url).slice(0, 500),
+      }));
+      batch.set(msgRef, {
+        ownerId: uid,
+        role: m.role === 'user' ? 'user' : 'assistant',
+        text: String(m.text || '...').slice(0, 8000) || '...',
+        animation: String(m.animation || 'idle').slice(0, 40),
+        emotion: String(m.emotion || 'neutral').slice(0, 40),
+        sources: safeSources,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    try {
+      await batch.commit();
+      migratedCount += 1;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `users/${uid}/conversations/${safeConvId}`);
+    }
+  }
+
+  return { migratedCount };
+}
+
 export async function deleteConversationRemote(
   uid: string,
   conversationId: string
@@ -337,8 +469,12 @@ export async function deleteConversationRemote(
 }
 
 export async function clearAllConversationsRemote(uid: string): Promise<void> {
-  const convs = await fetchConversations(uid);
-  for (const c of convs) {
-    await deleteConversationRemote(uid, c.id);
+  let page = await fetchConversationsPage(uid, 50, null);
+  while (page.items.length > 0) {
+    for (const c of page.items) {
+      await deleteConversationRemote(uid, c.id);
+    }
+    if (!page.hasMore || !page.lastDoc) break;
+    page = await fetchConversationsPage(uid, 50, page.lastDoc);
   }
 }

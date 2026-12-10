@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import {
   ArrowDown,
   ArrowUp,
@@ -32,6 +33,8 @@ import {
   parseMovementCommand,
   shouldTriggerWebSearch,
 } from './shared/commands';
+import { buildAdaptiveContextPayload } from './shared/contextMemory';
+import { extractSpeakablePhrase } from './shared/streamingMeta';
 import type {
   AnimationState,
   ChatMessage,
@@ -42,27 +45,54 @@ import type {
   UserSettings,
   VoiceId,
 } from './shared/types';
-import { auth, logOut, signInWithGoogle, type User } from './lib/firebase';
+import {
+  auth,
+  formatAuthError,
+  logOut,
+  refreshSignedInUser,
+  resendVerificationEmail,
+  resetUserPassword,
+  signInWithEmail,
+  signInWithGoogle,
+  signUpWithEmail,
+  updateAuthDisplayName,
+  type User,
+} from './lib/firebase';
 import {
   clearAllConversationsRemote,
+  createLocalBackupSnapshot,
   deleteConversationRemote,
   ensureUserProfile,
   fetchConversationMessages,
-  fetchConversations,
+  fetchConversationsPage,
   loadLocalCache,
   loadLocalSettings,
+  migrateLocalDataToCloud,
   persistConversationExchange,
   saveLocalCache,
   saveLocalSettings,
+  updateUserDisplayNameRemote,
   updateUserSettingsRemote,
 } from './lib/memoryStore';
 import { RobotStage } from './three/RobotStage';
-import { useAudioEngine } from './hooks/useAudioEngine';
+import { useAudioEngine, type SpeechStreamController } from './hooks/useAudioEngine';
 import { useNetworkAdaptive } from './hooks/useOnlineStatus';
 import { ControlDrawer, type DrawerTab } from './components/ControlDrawer';
 
 function makeId(prefix: string) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function safeReadJson<T>(res: Response): Promise<T> {
+  const ctype = res.headers.get('content-type') || '';
+  if (!ctype.includes('application/json')) {
+    const snippet = (await res.text().catch(() => '')).trim();
+    if (snippet.startsWith('<')) {
+      throw new Error('استجابة غير متوقعة من الخادم (HTML بدلاً من JSON). تأكد من تشغيل الخادم بشكل صحيح.');
+    }
+    throw new Error('تعذر قراءة استجابة الخادم بصيغة JSON.');
+  }
+  return (await res.json()) as T;
 }
 
 const MODE_LABELS: Record<RobotStateMode, string> = {
@@ -83,7 +113,7 @@ interface PendingImage {
 }
 
 export default function App() {
-  const { isOnline, networkTier } = useNetworkAdaptive();
+  const { isOnline, networkTier, reportLatencySample } = useNetworkAdaptive();
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [saveMemory, setSaveMemory] = useState(true);
@@ -99,6 +129,9 @@ export default function App() {
   const [conversations, setConversations] = useState<ConversationSummary[]>(
     () => loadLocalCache().conversations
   );
+  const [hasMoreConversations, setHasMoreConversations] = useState(false);
+  const [isLoadingMoreConversations, setIsLoadingMoreConversations] = useState(false);
+  const convCursorRef = useRef<QueryDocumentSnapshot | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
@@ -116,6 +149,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightRef = useRef(false);
+  const activeChatAbortRef = useRef<AbortController | null>(null);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -124,27 +158,45 @@ export default function App() {
   const activeConvIdRef = useRef(activeConvId);
   activeConvIdRef.current = activeConvId;
 
+  const syncVerifiedUserCloudState = useCallback(async (verifiedUser: User) => {
+    const profile = await ensureUserProfile(verifiedUser);
+    setSettings(profile.settings);
+    saveLocalSettings(profile.settings);
+    setSaveMemory(profile.saveMemory);
+
+    await migrateLocalDataToCloud(verifiedUser.uid).catch((err) =>
+      console.warn('Local migration notice:', err)
+    );
+
+    const page = await fetchConversationsPage(verifiedUser.uid, 25, null);
+    convCursorRef.current = page.lastDoc;
+    setHasMoreConversations(page.hasMore);
+    setConversations(page.items);
+  }, []);
+
   // Firebase Auth subscription & remote profile/history sync
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
-      if (!nextUser) return;
+      if (!nextUser) {
+        convCursorRef.current = null;
+        setHasMoreConversations(false);
+        setConversations(loadLocalCache().conversations);
+        return;
+      }
+      if (!nextUser.emailVerified) {
+        return;
+      }
 
       try {
-        const profile = await ensureUserProfile(nextUser);
-        setSettings(profile.settings);
-        saveLocalSettings(profile.settings);
-        setSaveMemory(profile.saveMemory);
-
-        const convs = await fetchConversations(nextUser.uid);
-        setConversations(convs);
+        await syncVerifiedUserCloudState(nextUser);
       } catch (err) {
         console.error('Failed to load user profile:', err);
       }
     });
     return unsub;
-  }, []);
+  }, [syncVerifiedUserCloudState]);
 
   // Scroll conversation side panel when messages update
   useEffect(() => {
@@ -163,7 +215,7 @@ export default function App() {
       setSettings((prev) => {
         const next = { ...prev, ...patch };
         saveLocalSettings(next);
-        if (user) {
+        if (user && user.emailVerified) {
           updateUserSettingsRemote(user.uid, next).catch((err) =>
             console.error('Settings sync failed:', err)
           );
@@ -179,9 +231,9 @@ export default function App() {
   }, []);
 
   const persistTurnIfAllowed = useCallback(
-    async (userMsg: ChatMessage, botMsg: ChatMessage) => {
+    async (userMsg: ChatMessage, botMsg: ChatMessage, priorMsgs?: ChatMessage[]) => {
       const convId = activeConvIdRef.current;
-      const prevMsgs = messagesRef.current;
+      const prevMsgs = priorMsgs ?? messagesRef.current;
       const isNew = prevMsgs.length === 0;
       const title =
         prevMsgs.find((m) => m.role === 'user')?.text.slice(0, 60) ||
@@ -206,7 +258,7 @@ export default function App() {
         saveLocalCache(nextConvs, cache.messagesByConv);
       }
 
-      if (user && saveMemory) {
+      if (user && user.emailVerified && saveMemory) {
         try {
           await persistConversationExchange({
             uid: user.uid,
@@ -274,11 +326,14 @@ export default function App() {
   });
 
   const cancelAllProcessing = useCallback(() => {
+    activeChatAbortRef.current?.abort();
+    activeChatAbortRef.current = null;
     inFlightRef.current = false;
     setIsSending(false);
     setErrorBanner(null);
     audioEngine.stopSpeaking();
     audioEngine.stopRecording();
+    audioEngine.abortTranscription();
     if (audioEngine.isLiveConnected || audioEngine.isLiveConnecting) {
       audioEngine.stopLiveSession();
     }
@@ -419,9 +474,28 @@ export default function App() {
         imagePreviewUrl: attachedImage?.dataUrl,
       };
 
+      const priorMessages = messagesRef.current;
+      const botMsgId = makeId('msg');
+      const streamCtrl = activeChatAbortRef.current;
+      streamCtrl?.abort();
+      const chatAbort = new AbortController();
+      activeChatAbortRef.current = chatAbort;
+
+      const timeoutMs =
+        networkTier === 'slow' ? 45_000 : networkTier === 'medium' ? 30_000 : 22_000;
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        chatAbort.abort();
+      }, timeoutMs);
+
       setMessages((prev) => [...prev, userMsg]);
       setInputText('');
       setPendingImage(null);
+
+      const speechSessionHolder: { current: SpeechStreamController | null } = {
+        current: null,
+      };
 
       try {
         // 1. Check immediate 3D movement command (never confused with normal questions)
@@ -435,7 +509,7 @@ export default function App() {
             const isEnglish = /^[a-zA-Z0-9\s!?.,']+$/.test(text);
             const replyText = isEnglish ? moveCmd.replyEn! : moveCmd.replyAr!;
             const botMsg: ChatMessage = {
-              id: makeId('msg'),
+              id: botMsgId,
               role: 'assistant',
               text: replyText,
               animation: moveCmd.animation,
@@ -444,7 +518,7 @@ export default function App() {
               timestamp: Date.now(),
             };
             setMessages((prev) => [...prev, botMsg]);
-            await persistTurnIfAllowed(userMsg, botMsg);
+            await persistTurnIfAllowed(userMsg, botMsg, priorMessages);
             await audioEngine.speakText(replyText, undefined, botMsg.emotion, botMsg.id);
             if (fromVoice && settingsRef.current.continuousMode) {
               audioEngine.startRecording();
@@ -462,7 +536,7 @@ export default function App() {
         if (!isOnline) {
           setAnimation('error');
           setEmotion('error');
-          setRobotMode('error');
+          setRobotMode('offline');
           setErrorBanner(
             'أنت غير متصل بالإنترنت حالياً. المحادثة الذكية والبحث المباشر يحتاجان إلى اتصال بالإنترنت، بينما يمكنك استعراض سجل المحادثات المحفوظ محلياً.'
           );
@@ -475,80 +549,277 @@ export default function App() {
         setAnimation(willSearch ? 'searching' : 'thinking');
         setEmotion(willSearch ? 'searching' : 'thinking');
 
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: displayPrompt,
-            history: messagesRef.current.slice(-12).map((m) => ({
-              role: m.role,
-              text: m.text,
-            })),
-            language: settingsRef.current.language,
-            dialect: switchedDialect ?? settingsRef.current.dialect,
-            autoDetectLang: settingsRef.current.autoDetectLang,
-            forceSearch,
-            image: attachedImage
-              ? { data: attachedImage.base64, mimeType: attachedImage.mimeType }
-              : null,
-          }),
+        const { history, contextSummary } = buildAdaptiveContextPayload(
+          priorMessages,
+          networkTier
+        );
+        const requestBody = JSON.stringify({
+          message: displayPrompt,
+          history,
+          contextSummary,
+          language: settingsRef.current.language,
+          dialect: switchedDialect ?? settingsRef.current.dialect,
+          autoDetectLang: settingsRef.current.autoDetectLang,
+          forceSearch,
+          networkTier,
+          image: attachedImage
+            ? { data: attachedImage.base64, mimeType: attachedImage.mimeType }
+            : null,
         });
 
-        const data = (await res.json()) as {
-          reply?: string;
-          animation?: AnimationState;
-          emotion?: EmotionState;
-          sources?: SearchSource[];
-          usedSearch?: boolean;
-          error?: string;
+        const startedAt = performance.now();
+        let firstTextMs: number | undefined;
+        let firstAudioMs: number | undefined;
+        let accumulatedText = '';
+        let phraseBuffer = '';
+        let streamedAdded = false;
+        let finalAnim: AnimationState = 'talking';
+        let finalEmotion: EmotionState = 'happy';
+        let finalSources: SearchSource[] = [];
+        let finalUsedSearch = willSearch;
+
+        const upsertStreamingBot = (nextText: string, streaming: boolean) => {
+          const msgObj: ChatMessage = {
+            id: botMsgId,
+            role: 'assistant',
+            text: nextText,
+            animation: finalAnim,
+            emotion: finalEmotion,
+            sources: finalSources,
+            usedSearch: finalUsedSearch,
+            timestamp: Date.now(),
+            streaming,
+          };
+          setMessages((prev) => {
+            if (!streamedAdded) {
+              streamedAdded = true;
+              return [...prev, msgObj];
+            }
+            return prev.map((m) => (m.id === botMsgId ? msgObj : m));
+          });
         };
 
-        if (!res.ok) {
-          throw new Error(data.error || 'تعذر الحصول على رد من الذكاء الاصطناعي.');
+        const runStreamingChat = async (): Promise<void> => {
+          const res = await fetch('/api/chat/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: chatAbort.signal,
+            body: requestBody,
+          });
+
+          const ctype = res.headers.get('content-type') || '';
+          if (!res.ok) {
+            const errData = ctype.includes('application/json')
+              ? await safeReadJson<{ error?: string }>(res).catch(() => ({ error: undefined }))
+              : { error: undefined };
+            throw new Error(
+              errData.error ||
+                (res.status === 503
+                  ? 'الخدمة غير متاحة مؤقتاً أو مفتاح Gemini غير مضاف.'
+                  : 'تعذر الحصول على رد من الذكاء الاصطناعي.')
+            );
+          }
+
+          if (!ctype.includes('text/event-stream') || !res.body) {
+            throw new Error('STREAM_UNAVAILABLE');
+          }
+
+          speechSessionHolder.current = audioEngine.beginSpeechStreamSession(
+            'happy',
+            botMsgId,
+            () => {
+              if (firstAudioMs === undefined) {
+                firstAudioMs = Math.round(performance.now() - startedAt);
+              }
+            }
+          );
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let sseBuf = '';
+
+          const handleBlock = (block: string) => {
+            let eventName = 'message';
+            let dataLine = '';
+            for (const line of block.split('\n')) {
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+            }
+            if (!dataLine) return;
+            const payload = JSON.parse(dataLine) as {
+              delta?: string;
+              animation?: AnimationState;
+              emotion?: EmotionState;
+              sources?: SearchSource[];
+              usedSearch?: boolean;
+              error?: string;
+            };
+
+            if (eventName === 'error') {
+              throw new Error(payload.error || 'تعذر إكمال البث المباشر للرد.');
+            }
+            if (eventName === 'chunk' && payload.delta) {
+              if (firstTextMs === undefined) {
+                firstTextMs = Math.round(performance.now() - startedAt);
+                reportLatencySample(firstTextMs);
+                setRobotMode('talking');
+                setAnimation('talking');
+                setEmotion('happy');
+              }
+              accumulatedText += payload.delta;
+              phraseBuffer += payload.delta;
+              upsertStreamingBot(accumulatedText, true);
+
+              const { phrase, rest } = extractSpeakablePhrase(phraseBuffer, false);
+              if (phrase) {
+                phraseBuffer = rest;
+                speechSessionHolder.current?.enqueuePhrase(phrase);
+              }
+            }
+            if (eventName === 'done') {
+              finalAnim = payload.animation || 'talking';
+              finalEmotion = payload.emotion || 'happy';
+              finalSources = payload.sources ?? [];
+              finalUsedSearch = Boolean(payload.usedSearch);
+            }
+          };
+
+          while (true) {
+            if (chatAbort.signal.aborted) {
+              reader.cancel().catch(() => {});
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            const { value, done } = await reader.read();
+            if (done) break;
+            sseBuf += decoder.decode(value, { stream: true });
+            let sepIdx: number;
+            while ((sepIdx = sseBuf.indexOf('\n\n')) !== -1) {
+              const block = sseBuf.slice(0, sepIdx).trim();
+              sseBuf = sseBuf.slice(sepIdx + 2);
+              if (block) handleBlock(block);
+            }
+          }
+          if (sseBuf.trim()) {
+            handleBlock(sseBuf.trim());
+          }
+        };
+
+        try {
+          await runStreamingChat();
+        } catch (streamErr) {
+          if (
+            (streamErr as Error).name === 'AbortError' ||
+            accumulatedText.trim().length > 0
+          ) {
+            throw streamErr;
+          }
+          speechSessionHolder.current?.abort();
+          speechSessionHolder.current = null;
+
+          // Fallback / retry once on non-streaming /api/chat endpoint
+          const fallbackRes = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: chatAbort.signal,
+            body: requestBody,
+          });
+          const data = await safeReadJson<{
+            reply?: string;
+            animation?: AnimationState;
+            emotion?: EmotionState;
+            sources?: SearchSource[];
+            usedSearch?: boolean;
+            error?: string;
+          }>(fallbackRes);
+
+          if (!fallbackRes.ok) {
+            throw new Error(data.error || 'تعذر الحصول على رد من الذكاء الاصطناعي.');
+          }
+          accumulatedText = data.reply || 'أهلاً بك!';
+          finalAnim = data.animation || 'talking';
+          finalEmotion = data.emotion || 'happy';
+          finalSources = data.sources ?? [];
+          finalUsedSearch = Boolean(data.usedSearch);
+          firstTextMs = Math.round(performance.now() - startedAt);
+          reportLatencySample(firstTextMs);
+          setAnimation(finalAnim);
+          setEmotion(finalEmotion);
+          setRobotMode('talking');
+          upsertStreamingBot(accumulatedText, false);
+          await audioEngine.speakText(accumulatedText, undefined, finalEmotion, botMsgId);
         }
 
-        const botAnim: AnimationState = data.animation || 'talking';
-        const botEmotion: EmotionState = data.emotion || 'happy';
-        const replyText = data.reply || 'أهلاً بك!';
-
-        setAnimation(botAnim);
-        setEmotion(botEmotion);
+        const replyText = accumulatedText.trim() || 'أهلاً بك!';
+        setAnimation(finalAnim);
+        setEmotion(finalEmotion);
         setRobotMode('talking');
 
         const botMsg: ChatMessage = {
-          id: makeId('msg'),
+          id: botMsgId,
           role: 'assistant',
           text: replyText,
-          animation: botAnim,
-          emotion: botEmotion,
-          sources: data.sources ?? [],
-          usedSearch: data.usedSearch,
+          animation: finalAnim,
+          emotion: finalEmotion,
+          sources: finalSources,
+          usedSearch: finalUsedSearch,
           timestamp: Date.now(),
+          streaming: false,
+          latency: {
+            firstTextMs,
+            firstAudioMs,
+            totalMs: Math.round(performance.now() - startedAt),
+          },
         };
 
-        setMessages((prev) => [...prev, botMsg]);
-        await persistTurnIfAllowed(userMsg, botMsg);
+        if (streamedAdded) {
+          setMessages((prev) => prev.map((m) => (m.id === botMsgId ? botMsg : m)));
+        } else {
+          setMessages((prev) => [...prev, botMsg]);
+        }
 
-        // Automatically speak every answer aloud with lip sync (zero duplicate calls)
-        await audioEngine.speakText(replyText, undefined, botEmotion, botMsg.id);
+        if (speechSessionHolder.current) {
+          const { phrase } = extractSpeakablePhrase(phraseBuffer, true);
+          if (phrase) {
+            speechSessionHolder.current.enqueuePhrase(phrase);
+          }
+          await Promise.all([
+            persistTurnIfAllowed(userMsg, botMsg, priorMessages),
+            speechSessionHolder.current.finish(),
+          ]);
+        } else {
+          await persistTurnIfAllowed(userMsg, botMsg, priorMessages);
+        }
 
-        if (botAnim === 'talking' || botAnim === 'searching') {
+        if (finalAnim === 'talking' || finalAnim === 'searching') {
           setAnimation('idle');
           setEmotion('happy');
         }
-        setRobotMode('idle');
+        setRobotMode(isOnline ? 'idle' : 'offline');
 
         if (fromVoice && settingsRef.current.continuousMode) {
           audioEngine.startRecording();
         }
       } catch (err) {
+        speechSessionHolder.current?.abort();
+        if ((err as Error).name === 'AbortError' && !timedOut) {
+          setRobotMode(isOnline ? 'idle' : 'offline');
+          return;
+        }
         setAnimation('error');
         setEmotion('error');
         setRobotMode('error');
         setErrorBanner(
-          err instanceof Error ? err.message : 'حدث خطأ أثناء الاتصال بالمساعد.'
+          timedOut
+            ? 'انتهت مهلة الطلب بسبب بطء أو انقطاع الاتصال. حاول مرة أخرى.'
+            : err instanceof Error
+              ? err.message
+              : 'حدث خطأ أثناء الاتصال بالمساعد.'
         );
       } finally {
+        window.clearTimeout(timeoutId);
+        if (activeChatAbortRef.current === chatAbort) {
+          activeChatAbortRef.current = null;
+        }
         setIsSending(false);
         inFlightRef.current = false;
       }
@@ -558,8 +829,10 @@ export default function App() {
       handleTriggerAnimation,
       handleUpdateSettings,
       isOnline,
+      networkTier,
       pendingImage,
       persistTurnIfAllowed,
+      reportLatencySample,
     ]
   );
 
@@ -590,7 +863,7 @@ export default function App() {
     async (convId: string) => {
       cancelAllProcessing();
       setActiveConvId(convId);
-      if (user && isOnline) {
+      if (user && user.emailVerified && isOnline) {
         try {
           const loaded = await fetchConversationMessages(user.uid, convId);
           setMessages(loaded);
@@ -633,7 +906,7 @@ export default function App() {
         setActiveConvId(makeId('conv'));
         setMessages([]);
       }
-      if (user) {
+      if (user && user.emailVerified) {
         await deleteConversationRemote(user.uid, convId);
       }
     },
@@ -641,11 +914,14 @@ export default function App() {
   );
 
   const handleClearAllMemory = useCallback(async () => {
+    createLocalBackupSnapshot();
     setConversations([]);
     setMessages([]);
     setActiveConvId(makeId('conv'));
     saveLocalCache([], {});
-    if (user) {
+    convCursorRef.current = null;
+    setHasMoreConversations(false);
+    if (user && user.emailVerified) {
       await clearAllConversationsRemote(user.uid);
     }
   }, [user]);
@@ -653,12 +929,46 @@ export default function App() {
   const handleToggleSaveMemory = useCallback(
     async (next: boolean) => {
       setSaveMemory(next);
-      if (user) {
+      if (user && user.emailVerified) {
         await updateUserSettingsRemote(user.uid, settings, next);
       }
     },
     [settings, user]
   );
+
+  const handleLoadMoreConversations = useCallback(async () => {
+    if (!user || !user.emailVerified || !convCursorRef.current || isLoadingMoreConversations) {
+      return;
+    }
+    setIsLoadingMoreConversations(true);
+    try {
+      const page = await fetchConversationsPage(user.uid, 25, convCursorRef.current);
+      convCursorRef.current = page.lastDoc;
+      setHasMoreConversations(page.hasMore);
+      setConversations((prev) => {
+        const existing = new Set(prev.map((c) => c.id));
+        const merged = [...prev, ...page.items.filter((c) => !existing.has(c.id))];
+        return merged.sort((a, b) => b.updatedAt - a.updatedAt);
+      });
+    } catch (err) {
+      console.error('Failed to load older conversations:', err);
+    } finally {
+      setIsLoadingMoreConversations(false);
+    }
+  }, [isLoadingMoreConversations, user]);
+
+  const handleExportBackup = useCallback(() => {
+    const snapshot = createLocalBackupSnapshot();
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `robo-baby-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }, []);
 
   const lastAssistantMessage = [...messages]
     .reverse()
@@ -1250,8 +1560,60 @@ export default function App() {
         user={user}
         saveMemory={saveMemory}
         onToggleSaveMemory={handleToggleSaveMemory}
-        onSignIn={() => signInWithGoogle().catch((e) => setErrorBanner(e.message))}
-        onSignOut={() => logOut().catch((e) => setErrorBanner(e.message))}
+        onSignIn={() =>
+          signInWithGoogle().catch((e) => setErrorBanner(formatAuthError(e)))
+        }
+        onSignInEmail={async (email, password) => {
+          try {
+            await signInWithEmail(email, password);
+          } catch (err) {
+            throw new Error(formatAuthError(err));
+          }
+        }}
+        onSignUpEmail={async (email, password, displayName) => {
+          try {
+            await signUpWithEmail(email, password, displayName);
+          } catch (err) {
+            throw new Error(formatAuthError(err));
+          }
+        }}
+        onResetPassword={async (email) => {
+          try {
+            await resetUserPassword(email);
+          } catch (err) {
+            throw new Error(formatAuthError(err));
+          }
+        }}
+        onResendVerification={async () => {
+          try {
+            await resendVerificationEmail();
+          } catch (err) {
+            throw new Error(formatAuthError(err));
+          }
+        }}
+        onRefreshVerification={async () => {
+          const refreshed = await refreshSignedInUser();
+          if (refreshed) {
+            setUser({ ...refreshed });
+            if (refreshed.emailVerified) {
+              await syncVerifiedUserCloudState(refreshed);
+            }
+          }
+        }}
+        onUpdateDisplayName={async (displayName) => {
+          if (!user || !user.emailVerified) return;
+          await updateAuthDisplayName(displayName);
+          await updateUserDisplayNameRemote(user.uid, displayName);
+          const refreshed = await refreshSignedInUser();
+          if (refreshed) {
+            setUser({ ...refreshed });
+          }
+        }}
+        onExportBackup={handleExportBackup}
+        hasMoreConversations={hasMoreConversations}
+        isLoadingMoreConversations={isLoadingMoreConversations}
+        onLoadMoreConversations={handleLoadMoreConversations}
+        onSignOut={() => logOut().catch((e) => setErrorBanner(formatAuthError(e)))}
         conversations={conversations}
         activeConvId={activeConvId}
         onSelectConversation={handleSelectConversation}

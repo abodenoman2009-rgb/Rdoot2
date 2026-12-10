@@ -1,15 +1,21 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  CheckCircle2,
   Cpu,
   Download,
   Globe,
   History,
+  KeyRound,
   LogIn,
   LogOut,
+  Mail,
   Palette,
+  RefreshCw,
+  Save,
   Sparkles,
   Trash2,
+  UserPlus,
   Volume2,
   X,
 } from 'lucide-react';
@@ -51,6 +57,16 @@ interface ControlDrawerProps {
   saveMemory: boolean;
   onToggleSaveMemory: (next: boolean) => void;
   onSignIn: () => void;
+  onSignInEmail?: (email: string, password: string) => Promise<void>;
+  onSignUpEmail?: (email: string, password: string, displayName: string) => Promise<void>;
+  onResetPassword?: (email: string) => Promise<void>;
+  onResendVerification?: () => Promise<void>;
+  onRefreshVerification?: () => Promise<void>;
+  onUpdateDisplayName?: (displayName: string) => Promise<void>;
+  onExportBackup?: () => void;
+  hasMoreConversations?: boolean;
+  isLoadingMoreConversations?: boolean;
+  onLoadMoreConversations?: () => void;
   onSignOut: () => void;
   conversations: ConversationSummary[];
   activeConvId: string | null;
@@ -82,6 +98,16 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
   saveMemory,
   onToggleSaveMemory,
   onSignIn,
+  onSignInEmail,
+  onSignUpEmail,
+  onResetPassword,
+  onResendVerification,
+  onRefreshVerification,
+  onUpdateDisplayName,
+  onExportBackup,
+  hasMoreConversations = false,
+  isLoadingMoreConversations = false,
+  onLoadMoreConversations,
   onSignOut,
   conversations,
   activeConvId,
@@ -91,6 +117,18 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
   onClearAllMemory,
   messages,
 }) => {
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'reset'>('login');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [nameInput, setNameInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authNotice, setAuthNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [profileNameDraft, setProfileNameDraft] = useState('');
+
+  useEffect(() => {
+    setProfileNameDraft(user?.displayName || '');
+  }, [user?.displayName]);
+
   if (!activeTab) return null;
 
   const networkLabel =
@@ -533,28 +571,150 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
               <section className="space-y-3">
                 <h3 className="text-sm font-bold text-cyan-300">الحساب والخصوصية</h3>
                 {user ? (
-                  <div className="flex items-center justify-between p-3 rounded-xl border border-slate-800 bg-slate-900/60 gap-2">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-100 truncate">
-                        {user.displayName || user.email}
+                  <div className="p-3 rounded-xl border border-slate-800 bg-slate-900/60 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-100 truncate">
+                          {user.displayName || user.email}
+                        </div>
+                        <div className="text-xs text-slate-400 truncate">{user.email}</div>
                       </div>
-                      <div className="text-xs text-slate-400 truncate">{user.email}</div>
+                      <button
+                        type="button"
+                        onClick={onSignOut}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 shrink-0"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>خروج</span>
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={onSignOut}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 shrink-0"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      <span>خروج</span>
-                    </button>
+
+                    {!user.emailVerified && (
+                      <div className="p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 space-y-2 text-xs text-amber-200">
+                        <p className="leading-relaxed">
+                          يرجى تأكيد بريدك الإلكتروني لتفعيل المزامنة السحابية وحماية بياناتك.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {onResendVerification && (
+                            <button
+                              type="button"
+                              disabled={authBusy}
+                              onClick={async () => {
+                                setAuthBusy(true);
+                                setAuthNotice(null);
+                                try {
+                                  await onResendVerification();
+                                  setAuthNotice({
+                                    type: 'ok',
+                                    text: 'تم إرسال رابط التفعيل إلى بريدك الإلكتروني.',
+                                  });
+                                } catch (err) {
+                                  setAuthNotice({
+                                    type: 'err',
+                                    text: err instanceof Error ? err.message : 'تعذر إرسال رابط التفعيل.',
+                                  });
+                                } finally {
+                                  setAuthBusy(false);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-400 text-slate-950 font-bold hover:bg-amber-300 disabled:opacity-50"
+                            >
+                              <Mail className="w-3 h-3" />
+                              <span>إعادة إرسال التفعيل</span>
+                            </button>
+                          )}
+                          {onRefreshVerification && (
+                            <button
+                              type="button"
+                              disabled={authBusy}
+                              onClick={async () => {
+                                setAuthBusy(true);
+                                setAuthNotice(null);
+                                try {
+                                  await onRefreshVerification();
+                                  setAuthNotice({
+                                    type: 'ok',
+                                    text: 'تم تحديث حالة الحساب.',
+                                  });
+                                } catch (err) {
+                                  setAuthNotice({
+                                    type: 'err',
+                                    text: err instanceof Error ? err.message : 'تعذر تحديث الحالة.',
+                                  });
+                                } finally {
+                                  setAuthBusy(false);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-400/50 text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>تحقق الآن</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {user.emailVerified && onUpdateDisplayName && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!profileNameDraft.trim()) return;
+                          setAuthBusy(true);
+                          setAuthNotice(null);
+                          try {
+                            await onUpdateDisplayName(profileNameDraft.trim());
+                            setAuthNotice({ type: 'ok', text: 'تم حفظ اسم الملف الشخصي بنجاح.' });
+                          } catch (err) {
+                            setAuthNotice({
+                              type: 'err',
+                              text: err instanceof Error ? err.message : 'تعذر تحديث الاسم.',
+                            });
+                          } finally {
+                            setAuthBusy(false);
+                          }
+                        }}
+                        className="flex items-center gap-2 pt-2 border-t border-slate-800/80"
+                      >
+                        <input
+                          type="text"
+                          value={profileNameDraft}
+                          onChange={(e) => setProfileNameDraft(e.target.value)}
+                          placeholder="الاسم الشخصي"
+                          maxLength={100}
+                          aria-label="الاسم الشخصي"
+                          className="flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-400"
+                        />
+                        <button
+                          type="submit"
+                          disabled={authBusy || !profileNameDraft.trim()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-cyan-300 disabled:opacity-50"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          <span>حفظ الاسم</span>
+                        </button>
+                      </form>
+                    )}
+
+                    {authNotice && (
+                      <div
+                        className={`text-xs px-2.5 py-1.5 rounded-lg ${
+                          authNotice.type === 'ok'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-rose-500/15 text-rose-300'
+                        }`}
+                      >
+                        {authNotice.text}
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900/60 space-y-2.5">
+                  <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900/60 space-y-3">
                     <p className="text-xs text-slate-300 leading-relaxed">
-                      سجّل الدخول بحساب Google لحفظ إعداداتك ومحادثاتك بأمان في السحابة والوصول
-                      إليها من أي جهاز مع حماية كاملة لبياناتك.
+                      سجّل الدخول لحفظ إعداداتك ومحادثاتك بأمان في السحابة والوصول إليها من أي
+                      جهاز مع ترحيل تلقائي لمحادثاتك المحلية.
                     </p>
+
                     <button
                       type="button"
                       onClick={onSignIn}
@@ -563,6 +723,155 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                       <LogIn className="w-4 h-4" />
                       <span>تسجيل الدخول عبر Google</span>
                     </button>
+
+                    {(onSignInEmail || onSignUpEmail) && (
+                      <div className="pt-2.5 border-t border-slate-800 space-y-2.5">
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthMode('login');
+                              setAuthNotice(null);
+                            }}
+                            className={`flex-1 py-1.5 rounded-lg font-semibold ${
+                              authMode === 'login'
+                                ? 'bg-[#1688f7] text-white'
+                                : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            دخول بالبريد
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthMode('signup');
+                              setAuthNotice(null);
+                            }}
+                            className={`flex-1 py-1.5 rounded-lg font-semibold ${
+                              authMode === 'signup'
+                                ? 'bg-[#1688f7] text-white'
+                                : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            حساب جديد
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthMode('reset');
+                              setAuthNotice(null);
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg font-semibold ${
+                              authMode === 'reset'
+                                ? 'bg-[#1688f7] text-white'
+                                : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            استعادة
+                          </button>
+                        </div>
+
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            setAuthBusy(true);
+                            setAuthNotice(null);
+                            try {
+                              if (authMode === 'signup' && onSignUpEmail) {
+                                await onSignUpEmail(emailInput, passwordInput, nameInput);
+                                setAuthNotice({
+                                  type: 'ok',
+                                  text: 'تم إنشاء الحساب وإرسال رابط التفعيل إلى بريدك الإلكتروني.',
+                                });
+                              } else if (authMode === 'login' && onSignInEmail) {
+                                await onSignInEmail(emailInput, passwordInput);
+                              } else if (authMode === 'reset' && onResetPassword) {
+                                await onResetPassword(emailInput);
+                                setAuthNotice({
+                                  type: 'ok',
+                                  text: 'تم إرسال رابط استعادة كلمة المرور إلى بريدك الإلكتروني.',
+                                });
+                              }
+                            } catch (err) {
+                              setAuthNotice({
+                                type: 'err',
+                                text: err instanceof Error ? err.message : 'تعذر تنفيذ العملية.',
+                              });
+                            } finally {
+                              setAuthBusy(false);
+                            }
+                          }}
+                          className="space-y-2"
+                        >
+                          {authMode === 'signup' && (
+                            <input
+                              type="text"
+                              value={nameInput}
+                              onChange={(e) => setNameInput(e.target.value)}
+                              placeholder="الاسم الكامل"
+                              maxLength={100}
+                              required
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-400"
+                            />
+                          )}
+                          <input
+                            type="email"
+                            value={emailInput}
+                            onChange={(e) => setEmailInput(e.target.value)}
+                            placeholder="البريد الإلكتروني"
+                            required
+                            dir="ltr"
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-1.5 text-xs text-white text-right focus:outline-none focus:border-cyan-400"
+                          />
+                          {authMode !== 'reset' && (
+                            <input
+                              type="password"
+                              value={passwordInput}
+                              onChange={(e) => setPasswordInput(e.target.value)}
+                              placeholder="كلمة المرور (6 أحرف فأكثر)"
+                              minLength={6}
+                              required
+                              dir="ltr"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-1.5 text-xs text-white text-right focus:outline-none focus:border-cyan-400"
+                            />
+                          )}
+                          <button
+                            type="submit"
+                            disabled={authBusy}
+                            className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-cyan-300 disabled:opacity-50"
+                          >
+                            {authMode === 'signup' ? (
+                              <>
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>إنشاء حساب</span>
+                              </>
+                            ) : authMode === 'reset' ? (
+                              <>
+                                <KeyRound className="w-3.5 h-3.5" />
+                                <span>إرسال رابط استعادة كلمة المرور</span>
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>تسجيل الدخول</span>
+                              </>
+                            )}
+                          </button>
+                        </form>
+
+                        {authNotice && (
+                          <div
+                            className={`text-xs px-2.5 py-1.5 rounded-lg ${
+                              authNotice.type === 'ok'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-rose-500/15 text-rose-300'
+                            }`}
+                          >
+                            {authNotice.text}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -585,9 +894,19 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
               </section>
 
               <section className="space-y-2.5 pt-3 border-t border-slate-800">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <h3 className="text-sm font-bold text-cyan-300">سجل المحادثات</h3>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {onExportBackup && (
+                      <button
+                        type="button"
+                        onClick={onExportBackup}
+                        title="تصدير نسخة احتياطية JSON"
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                      >
+                        نسخة احتياطية
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={onNewConversation}
@@ -647,6 +966,16 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                         </div>
                       );
                     })}
+                    {hasMoreConversations && onLoadMoreConversations && (
+                      <button
+                        type="button"
+                        disabled={isLoadingMoreConversations}
+                        onClick={onLoadMoreConversations}
+                        className="w-full py-2 rounded-xl border border-slate-700 bg-slate-900/80 hover:bg-slate-800 text-xs font-semibold text-cyan-300 disabled:opacity-50"
+                      >
+                        {isLoadingMoreConversations ? 'جاري التحميل...' : 'تحميل محادثات أقدم'}
+                      </button>
+                    )}
                   </div>
                 )}
               </section>
