@@ -48,37 +48,39 @@ const MISSING_KEY_PAYLOAD = {
   envVar: 'GEMINI_API_KEY',
 };
 
-const ai = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+let aiClient: GoogleGenAI | null = null;
+let betaAiClient: GoogleGenAI | null = null;
 
-// Dedicated v1beta clients for Gemini 3.8 TTS, Gemini 3.5 Transcribe, and Gemini 4 Live API
-const ttsAi = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+function requireAi(): GoogleGenAI {
+  if (!GEMINI_API_KEY) {
+    throw new Error('MISSING_GEMINI_API_KEY');
+  }
+  if (!aiClient) {
+    aiClient = new GoogleGenAI({
+      apiKey: GEMINI_API_KEY,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+  }
+  return aiClient;
+}
 
-const transcribeAi = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-const liveAi = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+function requireBetaAi(): GoogleGenAI {
+  if (!GEMINI_API_KEY) {
+    throw new Error('MISSING_GEMINI_API_KEY');
+  }
+  if (!betaAiClient) {
+    betaAiClient = new GoogleGenAI({
+      apiKey: GEMINI_API_KEY,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+  }
+  return betaAiClient;
+}
 
 const VALID_ANIMATIONS = new Set<AnimationState>([
   'idle',
@@ -447,9 +449,74 @@ function writeSseEvent(res: Response, event: string, data: unknown) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
+function isAllowedOrigin(originHeader: string | undefined, headers: http.IncomingHttpHeaders): boolean {
+  if (!originHeader) return true;
+  try {
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return false;
+    }
+    const originHost = parsedOrigin.host.toLowerCase();
+    const requestHosts = [
+      String(headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase(),
+      String(headers.host || '').trim().toLowerCase(),
+    ].filter(Boolean);
+
+    if (requestHosts.includes(originHost)) return true;
+
+    const appUrl = process.env.APP_URL;
+    if (appUrl) {
+      try {
+        if (new URL(appUrl).host.toLowerCase() === originHost) return true;
+      } catch {
+        // Ignore malformed APP_URL
+      }
+    }
+
+    if (
+      parsedOrigin.hostname === 'localhost' ||
+      parsedOrigin.hostname === '127.0.0.1'
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'microphone=(self), camera=()');
+    next();
+  });
+
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      if (!isAllowedOrigin(origin, req.headers)) {
+        res.status(403).json({ error: 'مصدر الطلب غير مصرح به.' });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   app.use(express.json({ limit: '16mb' }));
   app.use('/api', rateLimitApi);
 
@@ -597,7 +664,7 @@ async function startServer() {
         }
 
         try {
-          const stream = await ai.models.generateContentStream({
+          const stream = await requireAi().models.generateContentStream({
             model: modelName,
             contents,
             config: {
@@ -785,7 +852,7 @@ async function startServer() {
 
       let response;
       try {
-        response = await ai.models.generateContent({
+        response = await requireAi().models.generateContent({
           model: networkTier === 'slow' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
           contents,
           config: {
@@ -801,7 +868,7 @@ async function startServer() {
         if (pageCall && response.candidates?.[0]?.content) {
           const targetUrl = String((pageCall.args as { url?: string })?.url ?? '');
           const fetched = await fetchPublicPageSummary(targetUrl);
-          response = await ai.models.generateContent({
+          response = await requireAi().models.generateContent({
             model: 'gemini-4-hydrogen',
             contents: [
               ...contents,
@@ -832,7 +899,7 @@ async function startServer() {
           throw primaryErr;
         }
         await new Promise((r) => setTimeout(r, 400));
-        response = await ai.models.generateContent({
+        response = await requireAi().models.generateContent({
           model: 'gemini-3.5-flash-lite',
           contents,
           config: {
@@ -920,7 +987,7 @@ async function startServer() {
         modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
         voiceName: string
       ) => {
-        const stream = await ttsAi.models.generateContentStream({
+        const stream = await requireBetaAi().models.generateContentStream({
           model: modelName,
           contents: [
             {
@@ -1043,7 +1110,7 @@ async function startServer() {
         modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
         voiceName: string
       ) =>
-        ttsAi.models.generateContent({
+        requireBetaAi().models.generateContent({
           model: modelName,
           contents: [
             {
@@ -1156,7 +1223,7 @@ async function startServer() {
 
       let response;
       try {
-        response = await transcribeAi.models.generateContent({
+        response = await requireBetaAi().models.generateContent({
           model: 'gemini-3.5-transcribe',
           contents,
         });
@@ -1166,7 +1233,7 @@ async function startServer() {
           throw primaryErr;
         }
         await new Promise((r) => setTimeout(r, 300));
-        response = await ai.models.generateContent({
+        response = await requireAi().models.generateContent({
           model: 'gemini-3.5-flash-lite',
           contents,
         });
@@ -1208,8 +1275,13 @@ async function startServer() {
   // 4. Real-Time Bidirectional Gemini 4 Live API WebSocket Bridge (/api/live)
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (request, socket, head) => {
-    const pathname = new URL(request.url ?? '/', `http://${request.headers.host}`).pathname;
+    const pathname = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`).pathname;
     if (pathname === '/api/live') {
+      if (!isAllowedOrigin(request.headers.origin, request.headers)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
@@ -1268,9 +1340,9 @@ async function startServer() {
       }
     }, 25_000);
 
-    let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let session: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
     try {
-      session = await liveAi.live.connect({
+      session = await requireBetaAi().live.connect({
         model: 'gemini-4-live',
         config: {
           responseModalities: [Modality.AUDIO],
@@ -1418,7 +1490,24 @@ async function startServer() {
   // Mount Vite middlewares in development, or serve static dist/ in production
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('manifest.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            filePath.endsWith('offline.html')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
@@ -1443,5 +1532,13 @@ async function startServer() {
     console.log(`Robo Baby AI server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  safeLogError('Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  safeLogError('Uncaught server exception:', err);
+});
 
 startServer();

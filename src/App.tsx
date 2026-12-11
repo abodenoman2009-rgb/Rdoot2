@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import {
@@ -77,10 +77,23 @@ import {
 import { RobotStage } from './three/RobotStage';
 import { useAudioEngine, type SpeechStreamController } from './hooks/useAudioEngine';
 import { useNetworkAdaptive } from './hooks/useOnlineStatus';
-import { ControlDrawer, type DrawerTab } from './components/ControlDrawer';
+import type { DrawerTab } from './components/ControlDrawer';
+
+const ControlDrawer = lazy(() =>
+  import('./components/ControlDrawer').then((m) => ({ default: m.ControlDrawer }))
+);
 
 function makeId(prefix: string) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 async function safeReadJson<T>(res: Response): Promise<T> {
@@ -157,6 +170,7 @@ export default function App() {
   messagesRef.current = messages;
   const activeConvIdRef = useRef(activeConvId);
   activeConvIdRef.current = activeConvId;
+  const livePendingUserMsgRef = useRef<ChatMessage | null>(null);
 
   const syncVerifiedUserCloudState = useCallback(async (verifiedUser: User) => {
     const profile = await ensureUserProfile(verifiedUser);
@@ -279,21 +293,53 @@ export default function App() {
     [conversations, saveMemory, user]
   );
 
-  const handleLiveModelTranscript = useCallback(
+  const handleLiveUserTranscript = useCallback(
     (text: string, isFinal?: boolean) => {
       if (!isFinal) return;
-      const botMsg: ChatMessage = {
+      const clean = text.trim();
+      if (!clean) return;
+      const userMsg: ChatMessage = {
         id: makeId('msg'),
-        role: 'assistant',
-        text,
-        animation,
-        emotion,
+        role: 'user',
+        text: clean,
+        animation: 'listening',
+        emotion: 'listening',
         sources: [],
         timestamp: Date.now(),
       };
-      setMessages((prev) => [...prev, botMsg]);
+      livePendingUserMsgRef.current = userMsg;
+      setMessages((prev) => [...prev, userMsg]);
     },
-    [animation, emotion]
+    []
+  );
+
+  const handleLiveModelTranscript = useCallback(
+    (text: string, isFinal?: boolean, sources?: SearchSource[]) => {
+      if (!isFinal) return;
+      const clean = text.trim();
+      if (!clean) return;
+      const safeSources = (sources ?? []).filter((s) => isSafeHttpUrl(s.url));
+      const botMsg: ChatMessage = {
+        id: makeId('msg'),
+        role: 'assistant',
+        text: clean,
+        animation,
+        emotion,
+        sources: safeSources,
+        usedSearch: safeSources.length > 0,
+        timestamp: Date.now(),
+      };
+      const pendingUser = livePendingUserMsgRef.current;
+      livePendingUserMsgRef.current = null;
+      const priorMsgs = pendingUser
+        ? messagesRef.current.filter((m) => m.id !== pendingUser.id)
+        : messagesRef.current;
+      setMessages((prev) => [...prev, botMsg]);
+      if (pendingUser) {
+        void persistTurnIfAllowed(pendingUser, botMsg, priorMsgs);
+      }
+    },
+    [animation, emotion, persistTurnIfAllowed]
   );
 
   const handleLiveAnimation = useCallback(
@@ -315,6 +361,7 @@ export default function App() {
     onUserTranscript: async (transcript) => {
       await processInputRef.current(transcript, false, true);
     },
+    onLiveUserTranscript: handleLiveUserTranscript,
     onLiveModelTranscript: handleLiveModelTranscript,
     onLiveAnimation: handleLiveAnimation,
     onError: (msg) => {
@@ -324,6 +371,13 @@ export default function App() {
       setRobotMode('error');
     },
   });
+
+  // Push language/dialect updates to active Gemini Live session mid-call
+  useEffect(() => {
+    if (audioEngine.isLiveConnected) {
+      audioEngine.updateLiveContext(settings.language, settings.dialect);
+    }
+  }, [audioEngine.isLiveConnected, audioEngine.updateLiveContext, settings.dialect, settings.language]);
 
   const cancelAllProcessing = useCallback(() => {
     activeChatAbortRef.current?.abort();
@@ -967,7 +1021,7 @@ export default function App() {
     link.href = url;
     link.download = `robo-baby-backup-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, []);
 
   const lastAssistantMessage = [...messages]
@@ -1136,24 +1190,27 @@ export default function App() {
 
                     <p className="whitespace-pre-wrap">{msg.text}</p>
 
-                    {msg.sources && msg.sources.length > 0 && (
+                    {msg.sources &&
+                      msg.sources.some((src) => isSafeHttpUrl(src.url)) && (
                       <div className="mt-2.5 pt-2 border-t border-white/10 space-y-1">
                         <div className="flex items-center gap-1 text-[11px] font-semibold text-sky-300">
                           <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                           <span>مصادر مؤكدة من الويب:</span>
                         </div>
-                        {msg.sources.map((src) => (
-                          <a
-                            key={src.url}
-                            href={src.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex items-center gap-1 text-[11px] text-sky-300 hover:underline truncate"
-                          >
-                            <ExternalLink className="w-3 h-3 shrink-0" />
-                            <span className="truncate">{src.title}</span>
-                          </a>
-                        ))}
+                        {msg.sources
+                          .filter((src) => isSafeHttpUrl(src.url))
+                          .map((src) => (
+                            <a
+                              key={src.url}
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center gap-1 text-[11px] text-sky-300 hover:underline truncate"
+                            >
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{src.title}</span>
+                            </a>
+                          ))}
                       </div>
                     )}
                   </div>
@@ -1543,85 +1600,89 @@ export default function App() {
         )}
       </main>
 
-      {/* Settings / Controls Drawer */}
-      <ControlDrawer
-        activeTab={drawerTab}
-        onClose={() => setDrawerTab(null)}
-        onTabChange={setDrawerTab}
-        settings={settings}
-        onUpdateSettings={handleUpdateSettings}
-        volume={volume}
-        onUpdateVolume={setVolume}
-        networkTier={networkTier}
-        currentAnimation={animation}
-        onTriggerAnimation={handleTriggerAnimation}
-        onPreviewVoice={handlePreviewVoice}
-        onExportGLB={exportGLBFn}
-        user={user}
-        saveMemory={saveMemory}
-        onToggleSaveMemory={handleToggleSaveMemory}
-        onSignIn={() =>
-          signInWithGoogle().catch((e) => setErrorBanner(formatAuthError(e)))
-        }
-        onSignInEmail={async (email, password) => {
-          try {
-            await signInWithEmail(email, password);
-          } catch (err) {
-            throw new Error(formatAuthError(err));
-          }
-        }}
-        onSignUpEmail={async (email, password, displayName) => {
-          try {
-            await signUpWithEmail(email, password, displayName);
-          } catch (err) {
-            throw new Error(formatAuthError(err));
-          }
-        }}
-        onResetPassword={async (email) => {
-          try {
-            await resetUserPassword(email);
-          } catch (err) {
-            throw new Error(formatAuthError(err));
-          }
-        }}
-        onResendVerification={async () => {
-          try {
-            await resendVerificationEmail();
-          } catch (err) {
-            throw new Error(formatAuthError(err));
-          }
-        }}
-        onRefreshVerification={async () => {
-          const refreshed = await refreshSignedInUser();
-          if (refreshed) {
-            setUser({ ...refreshed });
-            if (refreshed.emailVerified) {
-              await syncVerifiedUserCloudState(refreshed);
+      {/* Settings / Controls Drawer (Lazy-loaded on open) */}
+      {drawerTab !== null && (
+        <Suspense fallback={null}>
+          <ControlDrawer
+            activeTab={drawerTab}
+            onClose={() => setDrawerTab(null)}
+            onTabChange={setDrawerTab}
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            volume={volume}
+            onUpdateVolume={setVolume}
+            networkTier={networkTier}
+            currentAnimation={animation}
+            onTriggerAnimation={handleTriggerAnimation}
+            onPreviewVoice={handlePreviewVoice}
+            onExportGLB={exportGLBFn}
+            user={user}
+            saveMemory={saveMemory}
+            onToggleSaveMemory={handleToggleSaveMemory}
+            onSignIn={() =>
+              signInWithGoogle().catch((e) => setErrorBanner(formatAuthError(e)))
             }
-          }
-        }}
-        onUpdateDisplayName={async (displayName) => {
-          if (!user || !user.emailVerified) return;
-          await updateAuthDisplayName(displayName);
-          await updateUserDisplayNameRemote(user.uid, displayName);
-          const refreshed = await refreshSignedInUser();
-          if (refreshed) {
-            setUser({ ...refreshed });
-          }
-        }}
-        onExportBackup={handleExportBackup}
-        hasMoreConversations={hasMoreConversations}
-        isLoadingMoreConversations={isLoadingMoreConversations}
-        onLoadMoreConversations={handleLoadMoreConversations}
-        onSignOut={() => logOut().catch((e) => setErrorBanner(formatAuthError(e)))}
-        conversations={conversations}
-        activeConvId={activeConvId}
-        onSelectConversation={handleSelectConversation}
-        onNewConversation={handleNewConversation}
-        onDeleteConversation={handleDeleteConversation}
-        onClearAllMemory={handleClearAllMemory}
-        messages={messages}
-      />
+            onSignInEmail={async (email, password) => {
+              try {
+                await signInWithEmail(email, password);
+              } catch (err) {
+                throw new Error(formatAuthError(err));
+              }
+            }}
+            onSignUpEmail={async (email, password, displayName) => {
+              try {
+                await signUpWithEmail(email, password, displayName);
+              } catch (err) {
+                throw new Error(formatAuthError(err));
+              }
+            }}
+            onResetPassword={async (email) => {
+              try {
+                await resetUserPassword(email);
+              } catch (err) {
+                throw new Error(formatAuthError(err));
+              }
+            }}
+            onResendVerification={async () => {
+              try {
+                await resendVerificationEmail();
+              } catch (err) {
+                throw new Error(formatAuthError(err));
+              }
+            }}
+            onRefreshVerification={async () => {
+              const refreshed = await refreshSignedInUser();
+              if (refreshed) {
+                setUser({ ...refreshed });
+                if (refreshed.emailVerified) {
+                  await syncVerifiedUserCloudState(refreshed);
+                }
+              }
+            }}
+            onUpdateDisplayName={async (displayName) => {
+              if (!user || !user.emailVerified) return;
+              await updateAuthDisplayName(displayName);
+              await updateUserDisplayNameRemote(user.uid, displayName);
+              const refreshed = await refreshSignedInUser();
+              if (refreshed) {
+                setUser({ ...refreshed });
+              }
+            }}
+            onExportBackup={handleExportBackup}
+            hasMoreConversations={hasMoreConversations}
+            isLoadingMoreConversations={isLoadingMoreConversations}
+            onLoadMoreConversations={handleLoadMoreConversations}
+            onSignOut={() => logOut().catch((e) => setErrorBanner(formatAuthError(e)))}
+            conversations={conversations}
+            activeConvId={activeConvId}
+            onSelectConversation={handleSelectConversation}
+            onNewConversation={handleNewConversation}
+            onDeleteConversation={handleDeleteConversation}
+            onClearAllMemory={handleClearAllMemory}
+            messages={messages}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

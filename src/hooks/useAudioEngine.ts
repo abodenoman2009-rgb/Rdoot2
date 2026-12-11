@@ -69,6 +69,53 @@ function computeRms(samples: Float32Array): number {
   return Math.sqrt(sum / Math.max(1, samples.length));
 }
 
+async function readSafeJson<T>(res: Response, htmlFallbackMsg: string): Promise<T> {
+  const ctype = res.headers.get('content-type') || '';
+  if (!ctype.includes('application/json')) {
+    const snippet = (await res.text().catch(() => '')).trim();
+    if (snippet.startsWith('<')) {
+      throw new Error(htmlFallbackMsg);
+    }
+    throw new Error('استجابة غير متوقعة من الخادم.');
+  }
+  return (await res.json()) as T;
+}
+
+async function fetchWithTimeout(
+  input: string,
+  init: RequestInit,
+  timeoutMs: number,
+  callerSignal?: AbortSignal
+): Promise<Response> {
+  const localCtrl = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    localCtrl.abort();
+  }, timeoutMs);
+
+  const onCallerAbort = () => localCtrl.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      localCtrl.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+
+  try {
+    return await fetch(input, { ...init, signal: localCtrl.signal });
+  } catch (err) {
+    if (timedOut && !(callerSignal?.aborted)) {
+      throw new Error('انتهت مهلة الاتصال بخدمة الصوت. حاول مرة أخرى.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
 export interface SpeechStreamController {
   enqueuePhrase: (phrase: string) => void;
   finish: () => Promise<void>;
@@ -300,15 +347,22 @@ export function useAudioEngine({
       messageId?: string,
       onFirstAudio?: () => void
     ): Promise<void> => {
-      const res = await fetch('/api/tts/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal,
-        body: JSON.stringify({ text, voiceId, emotion }),
-      });
+      const res = await fetchWithTimeout(
+        '/api/tts/stream',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, voiceId, emotion }),
+        },
+        20_000,
+        signal
+      );
 
       if (!res.ok || !res.body) {
-        const errData = await res.json().catch(() => ({}));
+        const errData = await readSafeJson<{ error?: string }>(
+          res,
+          'استجابة غير متوقعة من خدمة الصوت (HTML بدلاً من JSON).'
+        ).catch(() => ({ error: undefined }));
         throw new Error(errData.error || 'تعذر توليد الصوت المباشر.');
       }
 
@@ -379,25 +433,29 @@ export function useAudioEngine({
       let audioBase64 = ttsCacheRef.current.get(cacheKey);
 
       if (!audioBase64) {
-        const res = await fetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal,
-          body: JSON.stringify({ text, voiceId, emotion }),
-        });
+        const res = await fetchWithTimeout(
+          '/api/tts',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text, voiceId, emotion }),
+          },
+          20_000,
+          signal
+        );
 
-        const ctype = res.headers.get('content-type') || '';
         if (!res.ok) {
-          const errData = ctype.includes('application/json')
-            ? ((await res.json().catch(() => ({}))) as { error?: string })
-            : {};
+          const errData = await readSafeJson<{ error?: string }>(
+            res,
+            'استجابة غير متوقعة من خدمة الصوت (HTML بدلاً من JSON).'
+          ).catch(() => ({ error: undefined }));
           throw new Error(errData.error || 'فشل توليد الصوت');
         }
-        if (!ctype.includes('application/json')) {
-          throw new Error('استجابة غير متوقعة من خدمة الصوت.');
-        }
 
-        const data = (await res.json()) as { audioBase64?: string };
+        const data = await readSafeJson<{ audioBase64?: string }>(
+          res,
+          'استجابة غير متوقعة من خدمة الصوت (HTML بدلاً من JSON).'
+        );
         if (!data.audioBase64) return;
         audioBase64 = data.audioBase64;
         if (ttsCacheRef.current.size > 24) {
@@ -626,23 +684,33 @@ export function useAudioEngine({
         }
 
         if (!audioBase64) {
-          const res = await fetch('/api/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              text: clean,
-              voiceId: activeVoice,
-              emotion,
-            }),
-          });
+          const res = await fetchWithTimeout(
+            '/api/tts',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: clean,
+                voiceId: activeVoice,
+                emotion,
+              }),
+            },
+            20_000,
+            controller.signal
+          );
 
           if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
+            const errData = await readSafeJson<{ error?: string }>(
+              res,
+              'استجابة غير متوقعة من خدمة الصوت (HTML بدلاً من JSON).'
+            ).catch(() => ({ error: undefined }));
             throw new Error(errData.error || 'فشل توليد الصوت');
           }
 
-          const data = (await res.json()) as { audioBase64?: string };
+          const data = await readSafeJson<{ audioBase64?: string }>(
+            res,
+            'استجابة غير متوقعة من خدمة الصوت (HTML بدلاً من JSON).'
+          );
           if (!data.audioBase64) return;
           audioBase64 = data.audioBase64;
           if (ttsCacheRef.current.size > 24) {
@@ -743,6 +811,7 @@ export function useAudioEngine({
     recordingStartingRef.current = true;
     recordingCancelledRef.current = false;
 
+    let vadCtx: AudioContext | null = null;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -774,7 +843,7 @@ export function useAudioEngine({
       const chunks: Blob[] = [];
 
       // Adaptive VAD silence detector (ignores background room hum, detects end-of-speech)
-      const vadCtx = new AudioContext();
+      vadCtx = new AudioContext();
       const vadSource = vadCtx.createMediaStreamSource(stream);
       const vadAnalyser = vadCtx.createAnalyser();
       vadAnalyser.fftSize = 512;
@@ -817,7 +886,8 @@ export function useAudioEngine({
 
       recorder.onstop = async () => {
         cancelAnimationFrame(vadRafRef.current);
-        vadCtx.close().catch(() => {});
+        vadCtx?.close().catch(() => {});
+        vadCtx = null;
         for (const t of stream.getTracks()) t.stop();
         mediaStreamRef.current = null;
         setIsRecording(false);
@@ -859,11 +929,17 @@ export function useAudioEngine({
           });
 
           if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
+            const errData = await readSafeJson<{ error?: string }>(
+              res,
+              'استجابة غير متوقعة من خدمة التعرف على الصوت.'
+            ).catch(() => ({ error: undefined }));
             throw new Error(errData.error || 'فشل تحويل الصوت إلى نص');
           }
 
-          const { transcript } = (await res.json()) as { transcript?: string };
+          const { transcript } = await readSafeJson<{ transcript?: string }>(
+            res,
+            'استجابة غير متوقعة من خدمة التعرف على الصوت.'
+          );
           if (transcript && transcript.trim()) {
             await onUserTranscriptRef.current(transcript.trim());
           } else {
@@ -887,6 +963,11 @@ export function useAudioEngine({
     } catch (err) {
       recordingStartingRef.current = false;
       setIsRecording(false);
+      vadCtx?.close().catch(() => {});
+      if (mediaStreamRef.current) {
+        for (const t of mediaStreamRef.current.getTracks()) t.stop();
+        mediaStreamRef.current = null;
+      }
       const name = (err as DOMException)?.name;
       onErrorRef.current?.(
         name === 'NotAllowedError' || name === 'PermissionDeniedError'
